@@ -1,0 +1,18 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: light; }
+
+html, body { height: 100%; }
+body {
+  @apply bg-slate-50 text-slate-900 antialiased;
+}
+
+/* grid cells use tabular figures so numbers line up */
+.tabular { font-variant-numeric: tabular-nums; }
+
+/* thin, unobtrusive scrollbars for the data grid */
+.grid-scroll::-webkit-scrollbar { height: 10px; width: 10px; }
+.grid-scroll::-webkit-scrollbar-thumb { @apply bg-slate-300 rounded; }
+.grid-scroll::-webkit-scrollbar-track { @apply bg-transparent; }

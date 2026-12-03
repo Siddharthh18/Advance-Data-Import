@@ -1,0 +1,698 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Sparkles, X, Send, Loader2, Check, AlertTriangle } from "lucide-react";
+import { createClient } from "@/lib/supabase/client";
+import type { Column, FilterCondition } from "@/lib/types";
+import { detectFields, extractInlineTable, type ItemGroupFields } from "@/lib/itemGroup";
+
+type Msg =
+  | { role: "user"; text: string }
+  | { role: "assistant"; kind: "text"; text: string }
+  | { role: "assistant"; kind: "error"; text: string }
+  | { role: "assistant"; kind: "confirm"; text: string; intent: any; affected: number; applied?: boolean; warning?: string }
+  | { role: "assistant"; kind: "result"; text: string };
+
+export default function AssistantPanel({
+  datasetId,
+  columns,
+  canEdit,
+  onClose,
+  onApplyFilter,
+  onDataChanged,
+  onColumnsChanged,
+}: {
+  datasetId: string;
+  columns: Column[];
+  canEdit: boolean;
+  onClose: () => void;
+  onApplyFilter: (c: FilterCondition[]) => void;
+  onDataChanged: () => void;
+  onColumnsChanged: (c: Column[]) => void;
+}) {
+  const supabase = useMemo(() => createClient(), []);
+  const storeKey = `dataimport:assist:${datasetId}`;
+  // restore the recent conversation so it isn't blank after you close/reopen
+  const [messages, setMessages] = useState<Msg[]>(() => {
+    if (typeof window === "undefined") return [];
+    try {
+      const raw = localStorage.getItem(`dataimport:assist:${datasetId}`);
+      if (raw) return JSON.parse(raw) as Msg[];
+    } catch {}
+    return [];
+  });
+  const [input, setInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  const listRef = useRef<HTMLDivElement>(null);
+  const taRef = useRef<HTMLTextAreaElement>(null);
+
+  // keep the last ~10 exchanges in this browser
+  useEffect(() => {
+    try {
+      localStorage.setItem(storeKey, JSON.stringify(messages.slice(-20)));
+    } catch {}
+  }, [messages, storeKey]);
+
+  // always show the newest message (also on reopen)
+  useEffect(() => {
+    const el = listRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages]);
+
+  // grow the input with its content (up to a cap, then it scrolls)
+  useEffect(() => {
+    const el = taRef.current;
+    if (!el) return;
+    el.style.height = "0px";
+    el.style.height = Math.min(el.scrollHeight, 128) + "px";
+  }, [input]);
+
+  const firstCol = columns[0];
+
+  function push(m: Msg) {
+    setMessages((prev) => [...prev, m]);
+    setTimeout(() => listRef.current?.scrollTo({ top: 1e9, behavior: "smooth" }), 0);
+  }
+
+  // ---- static, token-free quick questions -----------------------------------
+  const suggestions: { label: string; run: () => Promise<void> }[] = [
+    {
+      label: "How many rows total?",
+      run: async () => {
+        const { count } = await supabase
+          .from("dataset_rows")
+          .select("id", { count: "exact", head: true })
+          .eq("dataset_id", datasetId);
+        push({ role: "assistant", kind: "text", text: `There are ${(count ?? 0).toLocaleString()} rows.` });
+      },
+    },
+    {
+      label: "How many rows to review?",
+      run: async () => {
+        const { count } = await supabase
+          .from("dataset_rows")
+          .select("id", { count: "exact", head: true })
+          .eq("dataset_id", datasetId)
+          .eq("status", "to_review");
+        push({ role: "assistant", kind: "text", text: `${(count ?? 0).toLocaleString()} rows are marked "To Review".` });
+      },
+    },
+    {
+      label: "How many have questions?",
+      run: async () => {
+        const { count } = await supabase
+          .from("dataset_rows")
+          .select("id", { count: "exact", head: true })
+          .eq("dataset_id", datasetId)
+          .eq("status", "has_question");
+        push({ role: "assistant", kind: "text", text: `${(count ?? 0).toLocaleString()} rows are marked "Has Question".` });
+      },
+    },
+    ...(firstCol
+      ? [
+          {
+            label: `Blank cells in "${firstCol.label}"`,
+            run: async () => {
+              const { count } = await supabase
+                .from("dataset_rows")
+                .select("id", { count: "exact", head: true })
+                .eq("dataset_id", datasetId)
+                .or(`data->>${firstCol.key}.is.null,data->>${firstCol.key}.eq.`);
+              push({
+                role: "assistant",
+                kind: "text",
+                text: `${(count ?? 0).toLocaleString()} rows have an empty "${firstCol.label}".`,
+              });
+            },
+          },
+          {
+            label: `Top values in "${firstCol.label}"`,
+            run: async () => {
+              const { data } = await supabase
+                .from("dataset_rows")
+                .select("data")
+                .eq("dataset_id", datasetId)
+                .limit(2000);
+              const freq = new Map<string, number>();
+              (data ?? []).forEach((r: any) => {
+                const v = (r.data?.[firstCol.key] ?? "").toString();
+                if (v) freq.set(v, (freq.get(v) || 0) + 1);
+              });
+              const top = [...freq.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
+              const text =
+                top.length === 0
+                  ? `No values found in "${firstCol.label}".`
+                  : `Top values in "${firstCol.label}" (sampled):\n` +
+                    top.map(([v, c]) => `• ${v} — ${c}`).join("\n");
+              push({ role: "assistant", kind: "text", text });
+            },
+          },
+        ]
+      : []),
+  ];
+
+  async function runSuggestion(s: { label: string; run: () => Promise<void> }) {
+    push({ role: "user", text: s.label });
+    setBusy(true);
+    try {
+      await s.run();
+    } catch (e: any) {
+      push({ role: "assistant", kind: "error", text: e?.message || "Couldn't run that." });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // run an exact count with the given conditions (read-only, runs as the user)
+  async function runCount(where: FilterCondition[]): Promise<number> {
+    let q = supabase.from("dataset_rows").select("id", { count: "exact", head: true }).eq("dataset_id", datasetId);
+    for (const c of where) {
+      const path = `data->>${c.column}`;
+      // treat the value literally (escape LIKE wildcards); match case only when cs
+      const esc = (c.value ?? "").replace(/[%_\\]/g, (m) => `\\${m}`);
+      if (c.op === "contains") q = c.cs ? q.like(path, `%${esc}%`) : q.ilike(path, `%${esc}%`);
+      else if (c.op === "starts_with") q = c.cs ? q.like(path, `${esc}%`) : q.ilike(path, `${esc}%`);
+      else if (c.op === "ends_with") q = c.cs ? q.like(path, `%${esc}`) : q.ilike(path, `%${esc}`);
+      else if (c.op === "eq") q = c.cs ? q.eq(path, c.value ?? "") : q.ilike(path, esc);
+      else if (c.op === "neq") q = c.cs ? q.neq(path, c.value ?? "") : q.not(path, "ilike", esc);
+      else if (c.op === "blank") q = q.or(`${path}.is.null,${path}.eq.`);
+      else if (c.op === "not_blank") q = q.not(path, "is", null);
+    }
+    const { count } = await q;
+    return count ?? 0;
+  }
+
+  function countAnswer(n: number, where: FilterCondition[]): string {
+    if (where.length === 0) return `There are ${n.toLocaleString()} rows in total.`;
+    const parts = where.map((w) => {
+      const label = columns.find((c) => c.key === w.column)?.label || w.column;
+      if (w.op === "blank") return `${label} is empty`;
+      if (w.op === "not_blank") return `${label} is not empty`;
+      if (w.op === "contains") return `${label} contains "${w.value}"`;
+      if (w.op === "neq") return `${label} is not "${w.value}"`;
+      return `${label} = "${w.value}"`;
+    });
+    return `${n.toLocaleString()} rows where ${parts.join(" and ")}.`;
+  }
+
+  // ---- free-form instruction -> preview -------------------------------------
+  async function submit() {
+    const prompt = input.trim();
+    if (!prompt) return;
+    setInput("");
+    push({ role: "user", text: prompt });
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/datasets/${datasetId}/assistant`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "The assistant couldn't handle that.");
+
+      // "how many …" — count and report the number (no filtering, no change)
+      if (json.intent?.action === "count") {
+        const where = (json.intent.where ?? []) as FilterCondition[];
+        const n = await runCount(where);
+        push({ role: "assistant", kind: "text", text: countAnswer(n, where) });
+        return;
+      }
+
+      // "unique values of X" — list distinct values with counts, in chat
+      if (json.intent?.action === "unique") {
+        const col = json.intent.column as string;
+        const { data, error } = await supabase.rpc("distinct_values", { p_dataset_id: datasetId, p_col: col, p_limit: 300 });
+        if (error) {
+          push({ role: "assistant", kind: "error", text: error.message });
+          return;
+        }
+        const vals = (data ?? []) as { value: string | null; cnt: number }[];
+        const label = columns.find((c) => c.key === col)?.label || col;
+        if (vals.length === 0) {
+          push({ role: "assistant", kind: "text", text: `No values found in "${label}".` });
+          return;
+        }
+        const lines = vals.map(
+          (v) => `• ${v.value === null || v.value === "" ? "(blank)" : v.value} — ${Number(v.cnt).toLocaleString()}`
+        );
+        push({
+          role: "assistant",
+          kind: "text",
+          text: `${vals.length.toLocaleString()} unique value(s) in "${label}":\n${lines.join("\n")}`,
+        });
+        return;
+      }
+
+      if (json.filter) {
+        onApplyFilter((json.intent?.where ?? []) as FilterCondition[]);
+        push({ role: "assistant", kind: "result", text: `Filtered the table: ${json.description}` });
+        return;
+      }
+      if (!canEdit) {
+        push({ role: "assistant", kind: "error", text: "You have view-only access, so this change can't be applied." });
+        return;
+      }
+
+      // "New Item Group" — the whole formula/cascade runs server-side in ONE
+      // pass (no matter how long the request was). We only preview the count.
+      if (json.intent?.action === "item_group") {
+        const { data: ds } = await supabase
+          .from("datasets")
+          .select("item_group_fields, prefix_map, ai_rules")
+          .eq("id", datasetId)
+          .single();
+        const saved = ((ds as any)?.item_group_fields ?? {}) as Partial<ItemGroupFields>;
+        const det = detectFields(columns);
+        const fields: ItemGroupFields = {
+          code: saved.code || det.code,
+          name: saved.name || det.name,
+          description: saved.description || det.description,
+          type_main: saved.type_main || det.type_main,
+          type_sub: saved.type_sub || det.type_sub,
+          category: saved.category || det.category,
+          target: saved.target || det.target,
+          prefix: saved.prefix || det.prefix,
+        };
+        // source the lookup from the prompt, the AI rules, or the saved panel
+        // table (prompt wins, then rules, then saved)
+        const inline = extractInlineTable(prompt);
+        const fromRules = extractInlineTable(((ds as any)?.ai_rules as string) ?? "");
+        const map = {
+          ...((ds as any)?.prefix_map ?? {}),
+          ...fromRules.prefixMap,
+          ...inline.prefixMap,
+        } as Record<string, string>;
+
+        if (!fields.code || !fields.target) {
+          push({
+            role: "assistant",
+            kind: "error",
+            text: "I couldn't tell which columns are the Item Code and the New Item Group. Open the Item Group panel (press Ctrl/Cmd+Shift+D, then “Item Group”) to set them once, then ask me again.",
+          });
+          return;
+        }
+
+        const { data: prev, error: pErr } = await supabase.rpc("generate_item_group", {
+          p_dataset_id: datasetId,
+          p_fields: fields,
+          p_map: map,
+          p_only_blank: false,
+          p_dry_run: true,
+        });
+        if (pErr) {
+          push({ role: "assistant", kind: "error", text: pErr.message });
+          return;
+        }
+        const count = (prev as any)?.count ?? 0;
+        const notes: string[] = [];
+        if (Object.keys(map).length === 0)
+          notes.push('No "FG Prefix" list is saved yet, so only the built-in rules (LMR400, HMOE, HMMC, Battery Cables, Harness, Kits) ran. Add your prefix list in the Item Group panel for the rest.');
+        if (!fields.type_main)
+          notes.push('I couldn’t find your "Type (RM/FG/TL…)" column — open the Item Group panel to set it, or most rows stay blank.');
+        push({
+          role: "assistant",
+          kind: "confirm",
+          text: json.description + (notes.length ? "\n\n" + notes.map((n) => "• " + n).join("\n") : ""),
+          intent: { action: "item_group", fields, map, only_blank: false },
+          affected: count,
+          warning: json.warning,
+        });
+        return;
+      }
+
+      // "New Item Prefix from New Item Group" (saved column→column lookup).
+      if (json.intent?.action === "map_column") {
+        const { data: ds } = await supabase
+          .from("datasets")
+          .select("item_group_fields, group_prefix_map, ai_rules")
+          .eq("id", datasetId)
+          .single();
+        const saved = ((ds as any)?.item_group_fields ?? {}) as Partial<ItemGroupFields>;
+        const det = detectFields(columns);
+        const groupCol = json.intent.source || saved.target || det.target; // read: New Item Group
+        const prefixCol = json.intent.target || saved.prefix || det.prefix; // write: New Item Prefix
+        // source the lookup from the prompt, the AI rules, or the saved panel
+        // table (prompt wins, then rules, then saved)
+        const inline = extractInlineTable(prompt);
+        const fromRules = extractInlineTable(((ds as any)?.ai_rules as string) ?? "");
+        const map = {
+          ...((ds as any)?.group_prefix_map ?? {}),
+          ...fromRules.groupPrefixMap,
+          ...inline.groupPrefixMap,
+        } as Record<string, string>;
+
+        if (!groupCol || !prefixCol) {
+          push({
+            role: "assistant",
+            kind: "error",
+            text: "I couldn't tell which columns are the New Item Group and New Item Prefix. Open the Item Group panel (Ctrl/Cmd+Shift+D → “Item Group”), set them and click Save table, then ask me again.",
+          });
+          return;
+        }
+        if (Object.keys(map).length === 0) {
+          push({
+            role: "assistant",
+            kind: "error",
+            text: "I don't have a prefix table to use. Put your “Item Group → New Prefix” table in AI rules, paste it right here in the message, or save it in the Item Group panel — any of those works. Each row needs the group name and its short code, e.g. “Braided Wires\\tBRW”.",
+          });
+          return;
+        }
+
+        const { data: prev, error: pErr } = await supabase.rpc("apply_value_map", {
+          p_dataset_id: datasetId,
+          p_source: groupCol,
+          p_target: prefixCol,
+          p_map: map,
+          p_only_blank: false,
+          p_dry_run: true,
+        });
+        if (pErr) {
+          push({ role: "assistant", kind: "error", text: pErr.message });
+          return;
+        }
+        const count = (prev as any)?.count ?? 0;
+        const sLabel = columns.find((c) => c.key === groupCol)?.label || groupCol;
+        const tLabel = columns.find((c) => c.key === prefixCol)?.label || prefixCol;
+        push({
+          role: "assistant",
+          kind: "confirm",
+          text: `Fill "${tLabel}" from "${sLabel}" using your saved prefix table.`,
+          intent: { action: "map_column", source: groupCol, target: prefixCol, map, only_blank: false },
+          affected: count,
+          warning: json.warning,
+        });
+        return;
+      }
+
+      // multi-step: show the ordered steps; they run in sequence on apply
+      if (json.intent?.action === "batch") {
+        push({
+          role: "assistant",
+          kind: "confirm",
+          text: json.description,
+          intent: json.intent,
+          affected: 0,
+          warning: json.warning,
+        });
+        return;
+      }
+
+      // Preview the change against the database — runs as you, under RLS.
+      const { data: preview, error: pErr } = await supabase.rpc("apply_operation", {
+        p_dataset_id: datasetId,
+        p_intent: json.intent,
+        p_dry_run: true,
+      });
+      if (pErr) {
+        push({ role: "assistant", kind: "error", text: pErr.message });
+        return;
+      }
+      push({
+        role: "assistant",
+        kind: "confirm",
+        text: json.description,
+        intent: json.intent,
+        affected: (preview as any)?.affected ?? 0,
+        warning: json.warning,
+      });
+    } catch (e: any) {
+      push({ role: "assistant", kind: "error", text: e?.message || "Something went wrong." });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function apply(idx: number, intent: any) {
+    setBusy(true);
+    try {
+      // "New Item Group": one server-side pass over the whole dataset
+      if (intent.action === "item_group") {
+        const { data: result, error } = await supabase.rpc("generate_item_group", {
+          p_dataset_id: datasetId,
+          p_fields: intent.fields,
+          p_map: intent.map,
+          p_only_blank: !!intent.only_blank,
+          p_dry_run: false,
+        });
+        if (error) throw new Error(error.message);
+        setMessages((prev) =>
+          prev.map((m, i) => (i === idx && m.role === "assistant" && m.kind === "confirm" ? { ...m, applied: true } : m))
+        );
+        const n = (result as any)?.count ?? 0;
+        push({ role: "assistant", kind: "result", text: `Done — set the New Item Group on ${Number(n).toLocaleString()} row(s).` });
+        onDataChanged();
+        return;
+      }
+
+      // column→column lookup: one server-side pass
+      if (intent.action === "map_column") {
+        const { data: result, error } = await supabase.rpc("apply_value_map", {
+          p_dataset_id: datasetId,
+          p_source: intent.source,
+          p_target: intent.target,
+          p_map: intent.map,
+          p_only_blank: !!intent.only_blank,
+          p_dry_run: false,
+        });
+        if (error) throw new Error(error.message);
+        setMessages((prev) =>
+          prev.map((m, i) => (i === idx && m.role === "assistant" && m.kind === "confirm" ? { ...m, applied: true } : m))
+        );
+        const n = (result as any)?.count ?? 0;
+        push({ role: "assistant", kind: "result", text: `Done — set the prefix on ${Number(n).toLocaleString()} row(s).` });
+        onDataChanged();
+        return;
+      }
+
+      // multi-step: run each step in order; a column added early is usable later
+      if (intent.action === "batch") {
+        const steps = (intent.steps ?? []) as any[];
+        let touchedColumns = false;
+        for (let s = 0; s < steps.length; s++) {
+          const step = steps[s];
+          if (step.action === "filter") {
+            onApplyFilter((step.where ?? []) as FilterCondition[]);
+            continue;
+          }
+          const { data, error } = await supabase.rpc("apply_operation", {
+            p_dataset_id: datasetId,
+            p_intent: step,
+            p_dry_run: false,
+          });
+          if (error) throw new Error(`Step ${s + 1} failed: ${error.message}`);
+          if (step.action === "add_column" || step.action === "delete_column") touchedColumns = true;
+        }
+        setMessages((prev) => prev.map((m, i) => (i === idx && m.role === "assistant" && m.kind === "confirm" ? { ...m, applied: true } : m)));
+        push({ role: "assistant", kind: "result", text: `Done — ran ${steps.length} step(s).` });
+        if (touchedColumns) {
+          const { data } = await supabase.from("datasets").select("columns").eq("id", datasetId).single();
+          if (data?.columns) onColumnsChanged(data.columns as Column[]);
+        }
+        onDataChanged();
+        return;
+      }
+
+      const { data: result, error } = await supabase.rpc("apply_operation", {
+        p_dataset_id: datasetId,
+        p_intent: intent,
+        p_dry_run: false,
+      });
+      if (error) throw new Error(error.message);
+
+      setMessages((prev) => prev.map((m, i) => (i === idx && m.role === "assistant" && m.kind === "confirm" ? { ...m, applied: true } : m)));
+      const n = (result as any)?.affected ?? 0;
+      push({ role: "assistant", kind: "result", text: `Done — ${Number(n).toLocaleString()} row(s) updated.` });
+
+      if (intent.action === "add_column" || intent.action === "delete_column") {
+        const { data } = await supabase.from("datasets").select("columns").eq("id", datasetId).single();
+        if (data?.columns) onColumnsChanged(data.columns as Column[]);
+      }
+      onDataChanged();
+    } catch (e: any) {
+      push({ role: "assistant", kind: "error", text: e?.message || "Couldn't apply the change." });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <aside className="flex w-[380px] shrink-0 flex-col border-l border-slate-200 bg-white">
+      <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
+        <span className="inline-flex items-center gap-2 font-medium">
+          <Sparkles size={16} className="text-indigo-600" /> Assistant
+        </span>
+        <div className="flex items-center gap-2">
+          {messages.length > 0 && (
+            <button
+              onClick={() => {
+                setMessages([]);
+                try {
+                  localStorage.removeItem(storeKey);
+                } catch {}
+              }}
+              className="text-xs text-slate-400 hover:text-slate-600"
+              title="Clear this conversation"
+            >
+              Clear
+            </button>
+          )}
+          <button onClick={onClose} className="text-slate-400 hover:text-slate-700">
+            <X size={18} />
+          </button>
+        </div>
+      </div>
+
+      <div ref={listRef} className="flex-1 min-h-0 space-y-3 overflow-auto px-4 py-4">
+        {messages.length === 0 && (
+          <div>
+            <p className="text-sm text-slate-500">
+              Ask about your data, or tell me what to change — find &amp; replace, set or clear values, add/remove
+              columns, delete rows, or filter the view.
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              {suggestions.map((s) => (
+                <button
+                  key={s.label}
+                  onClick={() => runSuggestion(s)}
+                  disabled={busy}
+                  className="rounded-full border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-700 hover:border-indigo-300 hover:bg-indigo-50 disabled:opacity-50"
+                >
+                  {s.label}
+                </button>
+              ))}
+            </div>
+
+            <details className="mt-4 rounded-lg border border-slate-200 p-3 text-xs text-slate-600">
+              <summary className="cursor-pointer font-medium text-slate-700">Tips for accurate results</summary>
+              <ul className="mt-2 list-disc space-y-1 pl-4">
+                <li>Say the change <em>and</em> which rows: <em>set "Status" to "Fixed" where UOM is "EA"</em>.</li>
+                <li>Quote a value for an exact, case-sensitive match — <em>'Harness'</em>. Unquoted ignores case.</li>
+                <li>Counting → <em>"how many rows where …"</em>; a list → <em>"unique values of &lt;column&gt;"</em>.</li>
+                <li>Big jobs are one phrase: <em>"generate the new item group"</em>, <em>"match the item group and set the new prefix"</em>.</li>
+                <li>One instruction at a time is most reliable — you always get a preview first.</li>
+              </ul>
+            </details>
+          </div>
+        )}
+
+        {messages.map((m, i) => {
+          if (m.role === "user") {
+            return (
+              <div key={i} className="ml-auto max-w-[85%] rounded-2xl rounded-br-sm bg-indigo-600 px-3 py-2 text-sm text-white">
+                {m.text}
+              </div>
+            );
+          }
+          if (m.kind === "error") {
+            return (
+              <div key={i} className="flex max-w-[90%] items-start gap-2 rounded-2xl rounded-bl-sm bg-red-50 px-3 py-2 text-sm text-red-700">
+                <AlertTriangle size={14} className="mt-0.5 shrink-0" /> {m.text}
+              </div>
+            );
+          }
+          if (m.kind === "confirm") {
+            const isBatch = m.intent?.action === "batch";
+            return (
+              <div key={i} className="max-w-[90%] rounded-2xl rounded-bl-sm border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm">
+                {isBatch ? (
+                  <>
+                    <p className="font-medium text-slate-700">
+                      This runs {m.intent?.steps?.length ?? 0} steps, in order:
+                    </p>
+                    <p className="mt-1 whitespace-pre-line text-slate-600">{m.text}</p>
+                  </>
+                ) : (
+                  <p className="text-slate-700">{m.text}</p>
+                )}
+                {m.warning && (
+                  <div className="mt-2 flex items-start gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-800">
+                    <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+                    <span>
+                      <span className="font-semibold">Heads up — this goes against a rule or something you did before: </span>
+                      {m.warning} You can still apply it, or cancel to adjust.
+                    </span>
+                  </div>
+                )}
+                {!isBatch && (
+                  <p className="mt-1 text-xs text-slate-500">
+                    {m.intent?.action === "add_column" || m.intent?.action === "delete_column" ? (
+                      "This changes the table's columns."
+                    ) : (
+                      <>
+                        This will affect <span className="font-semibold tabular">{m.affected.toLocaleString()}</span> row(s).
+                      </>
+                    )}
+                  </p>
+                )}
+                {m.applied ? (
+                  <p className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
+                    <Check size={13} /> Applied
+                  </p>
+                ) : (
+                  <div className="mt-2 flex gap-2">
+                    <button
+                      onClick={() => apply(i, m.intent)}
+                      disabled={busy}
+                      className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-60"
+                    >
+                      Apply change
+                    </button>
+                    <button
+                      onClick={() =>
+                        setMessages((prev) => prev.map((mm, j) => (j === i && mm.role === "assistant" && mm.kind === "confirm" ? { ...mm, applied: true } : mm)))
+                      }
+                      className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-600 hover:bg-white"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          }
+          // text / result
+          return (
+            <div key={i} className="max-w-[90%] whitespace-pre-line rounded-2xl rounded-bl-sm bg-slate-100 px-3 py-2 text-sm text-slate-700">
+              {m.text}
+            </div>
+          );
+        })}
+
+        {busy && (
+          <div className="inline-flex items-center gap-2 rounded-2xl rounded-bl-sm bg-slate-100 px-3 py-2 text-sm text-slate-500">
+            <Loader2 size={14} className="animate-spin" /> Working…
+          </div>
+        )}
+      </div>
+
+      <div className="border-t border-slate-200 p-3">
+        <div className="flex items-end gap-2">
+          <textarea
+            ref={taRef}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                if (!busy) submit();
+              }
+            }}
+            disabled={busy}
+            rows={1}
+            placeholder={busy ? "Working…" : 'e.g. replace "N/A" with blank in Email'}
+            className="max-h-32 flex-1 resize-none overflow-y-auto rounded-lg border border-slate-300 px-3 py-2 text-sm leading-5 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400"
+          />
+          <button
+            onClick={submit}
+            disabled={busy || !input.trim()}
+            className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50"
+          >
+            {busy ? <Loader2 size={16} className="animate-spin" /> : <Send size={16} />}
+          </button>
+        </div>
+        <p className="mt-1.5 text-[11px] text-slate-400">Changes always preview first — nothing is applied until you confirm.</p>
+      </div>
+    </aside>
+  );
+}
