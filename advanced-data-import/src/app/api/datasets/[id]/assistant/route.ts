@@ -1,8 +1,12 @@
 import { NextResponse } from "next/server";
 import { getRequestUser } from "@/lib/server-auth";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { nlToIntent, validateIntent } from "@/lib/intent";
+import { nlToIntent, validateIntent, planSteps } from "@/lib/intent";
 import type { Column } from "@/lib/types";
+
+// actions that can live inside a batch (the ones apply_operation runs per step)
+const BATCHABLE = new Set(["find_replace", "set_value", "clear_value", "delete_rows", "add_column", "delete_column"]);
+const warnOf = (raw: any) => (typeof raw?.warning === "string" && raw.warning.trim() ? raw.warning.trim() : undefined);
 
 export const runtime = "nodejs";
 
@@ -34,21 +38,57 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
     .limit(25);
   const history = (logRows ?? []).map((r: any) => r.prompt as string).reverse();
 
-  let raw;
-  try {
-    raw = await nlToIntent(prompt, cols, rules, history);
-  } catch (e: any) {
-    return NextResponse.json({ error: e.message }, { status: 400 });
-  }
+  // The single-shot path: let the model turn the whole request into one intent
+  // (it may itself return a batch). Used directly for questions/known jobs, and
+  // as the fallback if divide-and-conquer can't produce a clean batch.
+  const singleShot = async () => {
+    const raw = await nlToIntent(prompt, cols, rules, history);
+    const { intent, description } = validateIntent(raw, cols);
+    return { intent, description, warning: warnOf(raw) };
+  };
 
-  let intent, description;
-  try {
-    ({ intent, description } = validateIntent(raw, cols));
-  } catch (e: any) {
-    return NextResponse.json({ error: e.message }, { status: 400 });
-  }
+  // Only decompose plain multi-change edits. Questions and the big one-shot jobs
+  // (item group / new prefix) must stay whole, so we don't pull them apart.
+  const bigJobOrQuestion = /\b(item group|new item group|new item prefix|new prefix|how many|count|number of|unique|distinct)\b/i.test(
+    prompt
+  );
+  const looksMultiPart = /\n|;|\band\b|\bthen\b|\balso\b|\bafter that\b/i.test(prompt) || prompt.length > 140;
 
-  const warning = typeof raw.warning === "string" && raw.warning.trim() ? raw.warning.trim() : undefined;
+  let intent: any, description: string, warning: string | undefined;
+  try {
+    if (looksMultiPart && !bigJobOrQuestion) {
+      // DIVIDE: split into atomic instructions
+      const steps = await planSteps(prompt, cols, rules, history);
+      if (steps.length > 1) {
+        // CONQUER: convert each atomic instruction on its own, in parallel
+        const rawSteps = await Promise.all(steps.map((s) => nlToIntent(s, cols, rules, history)));
+        // MERGE: one batch (validation resolves columns + ordering dependencies)
+        const merged = validateIntent({ action: "batch", steps: rawSteps }, cols);
+        const allBatchable =
+          merged.intent.action === "batch" && (merged.intent.steps ?? []).every((st) => BATCHABLE.has(st.action));
+        if (allBatchable) {
+          intent = merged.intent;
+          description = merged.description;
+          const ws = rawSteps.map(warnOf).filter(Boolean) as string[];
+          warning = ws.length ? ws.join(" ") : undefined;
+        } else {
+          // a step was a question/known job — hand the whole thing to one call
+          ({ intent, description, warning } = await singleShot());
+        }
+      } else {
+        ({ intent, description, warning } = await singleShot());
+      }
+    } else {
+      ({ intent, description, warning } = await singleShot());
+    }
+  } catch {
+    // anything went wrong in the divide path — fall back to the single shot
+    try {
+      ({ intent, description, warning } = await singleShot());
+    } catch (e2: any) {
+      return NextResponse.json({ error: e2?.message || "I couldn't understand that request." }, { status: 400 });
+    }
+  }
 
   // remember this prompt (best-effort) so future requests have the history
   admin.from("dataset_prompt_log").insert({ dataset_id: id, author_id: user.id, prompt }).then(() => {});

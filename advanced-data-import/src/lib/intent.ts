@@ -217,6 +217,12 @@ function systemPrompt(cols: Column[], rules?: string | null, history?: string[])
       : "";
   return `You convert a user's request about a data table into ONE JSON object. Output ONLY the JSON — no prose, no markdown fences.
 
+UNDERSTANDING THE REQUEST (read for intent, not keywords):
+- The user writes in everyday, imperfect language — typos, loose grammar, different words for the same thing. Map meaning to actions. Treat as the same: set / make / put / change / update / assign a value; remove / clear / empty a value; delete / remove rows; add / create / insert a column; find / replace / swap text; show / filter / see rows; how many / count / number of; unique / distinct / list the values of.
+- Match columns LOOSELY to the list below: ignore case, extra spaces, and small spelling slips, and accept a close or partial name (e.g. "item grp", "the group column" → "New Item Group"). Always output the column's exact label from the list.
+- DIVIDE AND CONQUER: if the request bundles SEVERAL changes, output a "batch" whose steps are each exactly ONE change, in order. If a later step uses a column an earlier step adds, put the add_column step first.
+- Never invent a column or value the user didn't give. If you genuinely can't tell which column is meant, choose the closest one from the list rather than failing.
+
 The table has these columns:
 ${colList}
 ${rulesBlock}${historyBlock}
@@ -352,26 +358,79 @@ function extractJson(text: string): any {
   }
 }
 
+function getClient(): { client: Anthropic; model: string } {
+  const apiKey = process.env.ANTHROPIC_API_KEY;
+  if (!apiKey) throw new Error("The assistant isn't configured. Set ANTHROPIC_API_KEY on the server.");
+  const model = process.env.ANTHROPIC_MODEL || "claude-haiku-5-5";
+  return { client: new Anthropic({ apiKey }), model };
+}
+
+const textOf = (m: any) =>
+  (m?.content ?? [])
+    .filter((b: any) => b.type === "text")
+    .map((b: any) => b.text)
+    .join("\n");
+
+// DIVIDE: split a possibly multi-part request into atomic, one-change-each
+// instructions. Returns [prompt] when it's already a single instruction or a
+// single known job (count / unique / item_group / map_column / a pasted table),
+// so the caller can use the normal single-intent path. This is the "divide" half
+// of divide-and-conquer: each returned step is simple enough to convert with
+// high accuracy, and the caller re-merges them into one previewed batch.
+export async function planSteps(
+  prompt: string,
+  cols: Column[],
+  rules?: string | null,
+  history?: string[]
+): Promise<string[]> {
+  const { client, model } = getClient();
+  const colList = cols.map((c) => `"${c.label}"`).join(", ");
+  const rulesHint =
+    rules && rules.trim()
+      ? `\nThe owner's rules (may name conditions/values to apply) — read for meaning, keep as context:\n"""\n${rules.trim().slice(0, 8000)}\n"""\n`
+      : "";
+  const sys = `You split a spreadsheet-editing request into an ordered list of ATOMIC steps for a data assistant. Each step is EXACTLY ONE change or question, written as a short, clear, self-contained plain-English instruction. Preserve the user's column names and values VERBATIM. Do NOT solve, compute, merge or rephrase the meaning — only divide.
+
+Keep as a SINGLE step (never split these):
+- generating / determining / filling the "New Item Group"
+- filling / matching the "New Item Prefix" from the item group (or "set new prefix per the rules/table")
+- a "how many" / count question
+- listing unique / distinct values of a column
+- any single instruction that already does one thing
+- a pasted mapping / lookup table belongs to the ONE step that uses it, never split row by row
+
+Split when the request clearly contains SEPARATE instructions — joined by "and", "then", "also", "after that", semicolons, new lines, or a numbered/bulleted list (e.g. "set A to 1 where X, set B to 2 where Y, and delete rows where Z" → three steps).
+
+Columns in this sheet: ${colList || "(none)"}.${rulesHint}
+Return ONLY JSON: {"steps":["step one","step two", ...]}. One element = the whole request if it's already single.`;
+
+  try {
+    const msg = await client.messages.create({
+      model,
+      max_tokens: 4096,
+      system: [{ type: "text", text: sys, cache_control: { type: "ephemeral" } }],
+      messages: [{ role: "user", content: prompt }],
+    });
+    const data = extractJson(textOf(msg));
+    const steps = Array.isArray(data?.steps) ? data.steps.map((s: any) => String(s).trim()).filter(Boolean) : [];
+    return steps.length ? steps : [prompt];
+  } catch {
+    return [prompt]; // planner failed — fall back to the single path
+  }
+}
+
 // Call the model. Returns the raw parsed JSON (validate it with validateIntent).
-// Defaults to the cheapest current model (Claude Haiku 5.5) since each call only
-// has to emit a tiny JSON object. Override with ANTHROPIC_MODEL if you like.
+// Defaults to the cheapest current model (Claude Haiku 5.5). For the most
+// accurate understanding of loose, human phrasing, set ANTHROPIC_MODEL to a
+// stronger model (e.g. claude-sonnet-5-5).
 export async function nlToIntent(
   prompt: string,
   cols: Column[],
   rules?: string | null,
   history?: string[]
 ): Promise<any> {
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) throw new Error("The assistant isn't configured. Set ANTHROPIC_API_KEY on the server.");
-  const model = process.env.ANTHROPIC_MODEL || "claude-haiku-5-5";
-  const client = new Anthropic({ apiKey });
-
+  const { client, model } = getClient();
   const sys = systemPrompt(cols, rules, history);
-  const textOf = (m: any) =>
-    (m?.content ?? [])
-      .filter((b: any) => b.type === "text")
-      .map((b: any) => b.text)
-      .join("\n");
 
   let msg;
   try {
@@ -381,7 +440,7 @@ export async function nlToIntent(
       // instead of being cut off mid-JSON (the old 400-token cap was the cause
       // of "I couldn't turn that into an action" on lengthy prompts). The reply
       // is still just one JSON object, so normal requests stay cheap.
-      max_tokens: 3000,
+      max_tokens: 4096,
       // Prompt caching: the system prompt (instructions + examples + this
       // dataset's columns) is identical for every assistant command on the same
       // dataset, so caching it means repeat commands within ~5 min only pay ~10%
@@ -408,7 +467,7 @@ export async function nlToIntent(
   try {
     const fix = await client.messages.create({
       model,
-      max_tokens: 3000,
+      max_tokens: 4096,
       system: [
         {
           type: "text",

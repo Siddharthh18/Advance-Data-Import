@@ -13,7 +13,6 @@ import {
   Loader2,
   Download,
   BookText,
-  Wand2,
   Pencil,
   Check,
   Trash2,
@@ -31,7 +30,6 @@ import {
 import AssistantPanel from "./AssistantPanel";
 import NotesPanel from "./NotesPanel";
 import RulesPanel from "./RulesPanel";
-import ItemGroupPanel from "./ItemGroupPanel";
 import ShareDialog from "./ShareDialog";
 
 const PAGE_SIZES = [25, 50, 100, 250];
@@ -212,7 +210,9 @@ export default function DatasetView({
         else if (c.op === "eq") q = c.cs ? q.eq(path, c.value ?? "") : q.ilike(path, esc);
         else if (c.op === "neq") q = c.cs ? q.neq(path, c.value ?? "") : q.not(path, "ilike", esc);
         else if (c.op === "blank") q = q.or(`${path}.is.null,${path}.eq.`);
-        else if (c.op === "not_blank") q = q.not(path, "is", null);
+        // not empty = NOT (col = "") — excludes both "" and null, mirroring the
+        // blank check. (IS NOT NULL kept "" cells; .neq(path,"") matched nothing.)
+        else if (c.op === "not_blank") q = q.not(path, "eq", "");
       }
       return q;
     },
@@ -245,16 +245,17 @@ export default function DatasetView({
       return;
     }
 
-    // 2) COUNT — only when the filter changed, and tolerant of failure so a slow
-    //    count never blanks the grid or blocks the UI.
+    // 2) COUNT — only when the filter changed. Done in the database (count_rows)
+    //    for correct NULL/"" handling and so a slow/large scan can't blank the
+    //    grid. Tolerant of failure: on error we keep the previous total.
     if (needCount) {
       try {
-        const cq = applyConditions(
-          supabase.from("dataset_rows").select("id", { count: "exact", head: true }).eq("dataset_id", datasetId)
-        );
-        const { count, error: cErr } = await cq;
-        if (seq === reqSeq.current && !cErr && typeof count === "number") {
-          setTotal(count);
+        const { data: cnt, error: cErr } = await supabase.rpc("count_rows", {
+          p_dataset_id: datasetId,
+          p_where: conditions,
+        });
+        if (seq === reqSeq.current && !cErr && cnt != null) {
+          setTotal(Number(cnt));
           countedSig.current = sig;
         }
       } catch {
@@ -588,9 +589,6 @@ export default function DatasetView({
             {devMode && canManageRules && (
               <PanelButton active={panel === "rules"} onClick={() => openPanel("rules")} icon={<BookText size={15} />} label="AI rules" />
             )}
-            {devMode && canManageRules && (
-              <PanelButton active={panel === "itemgroup"} onClick={() => openPanel("itemgroup")} icon={<Wand2 size={15} />} label="Item Group" />
-            )}
             <a
               href={`/api/datasets/${datasetId}/export`}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-50"
@@ -819,17 +817,6 @@ export default function DatasetView({
         <NotesPanel datasetId={datasetId} onClose={() => setPanel(null)} />
       ) : panel === "rules" ? (
         <RulesPanel datasetId={datasetId} canEdit={["owner", "admin"].includes(permission)} onClose={() => setPanel(null)} />
-      ) : panel === "itemgroup" ? (
-        <ItemGroupPanel
-          datasetId={datasetId}
-          columns={columns}
-          canEdit={["owner", "admin"].includes(permission)}
-          onClose={() => setPanel(null)}
-          onDataChanged={() => {
-            countedSig.current = null; // row contents changed
-            fetchRows();
-          }}
-        />
       ) : null}
 
       {/* Assistant stays mounted after first open (hidden when not active) so a

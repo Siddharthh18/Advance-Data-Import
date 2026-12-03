@@ -46,6 +46,46 @@ export default function AssistantPanel({
   const listRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
 
+  // resizable width (drag the left edge). Persisted per browser.
+  const WIDTH_KEY = "dataimport:assistWidth";
+  const clampW = (w: number) => Math.min(900, Math.max(320, w));
+  const [width, setWidth] = useState<number>(() => {
+    if (typeof window === "undefined") return 400;
+    const v = Number(localStorage.getItem("dataimport:assistWidth"));
+    return v >= 320 && v <= 900 ? v : 400;
+  });
+  const widthRef = useRef(width);
+  const resizing = useRef(false);
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      if (!resizing.current) return;
+      const w = clampW(window.innerWidth - e.clientX); // panel sits on the right edge
+      widthRef.current = w;
+      setWidth(w);
+    };
+    const onUp = () => {
+      if (!resizing.current) return;
+      resizing.current = false;
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+      try {
+        localStorage.setItem(WIDTH_KEY, String(widthRef.current));
+      } catch {}
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, []);
+  const startResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    resizing.current = true;
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "col-resize";
+  };
+
   // keep the last ~10 exchanges in this browser
   useEffect(() => {
     try {
@@ -113,15 +153,11 @@ export default function AssistantPanel({
           {
             label: `Blank cells in "${firstCol.label}"`,
             run: async () => {
-              const { count } = await supabase
-                .from("dataset_rows")
-                .select("id", { count: "exact", head: true })
-                .eq("dataset_id", datasetId)
-                .or(`data->>${firstCol.key}.is.null,data->>${firstCol.key}.eq.`);
+              const n = await runCount([{ column: firstCol.key, op: "blank" }]);
               push({
                 role: "assistant",
                 kind: "text",
-                text: `${(count ?? 0).toLocaleString()} rows have an empty "${firstCol.label}".`,
+                text: `${n.toLocaleString()} rows have an empty "${firstCol.label}".`,
               });
             },
           },
@@ -163,23 +199,13 @@ export default function AssistantPanel({
     }
   }
 
-  // run an exact count with the given conditions (read-only, runs as the user)
+  // run an exact count with the given conditions — done in the database by the
+  // count_rows function so NULL/"" handling is correct and large scans don't
+  // silently fail (the old client-side PostgREST filters were flaky on 82k rows).
   async function runCount(where: FilterCondition[]): Promise<number> {
-    let q = supabase.from("dataset_rows").select("id", { count: "exact", head: true }).eq("dataset_id", datasetId);
-    for (const c of where) {
-      const path = `data->>${c.column}`;
-      // treat the value literally (escape LIKE wildcards); match case only when cs
-      const esc = (c.value ?? "").replace(/[%_\\]/g, (m) => `\\${m}`);
-      if (c.op === "contains") q = c.cs ? q.like(path, `%${esc}%`) : q.ilike(path, `%${esc}%`);
-      else if (c.op === "starts_with") q = c.cs ? q.like(path, `${esc}%`) : q.ilike(path, `${esc}%`);
-      else if (c.op === "ends_with") q = c.cs ? q.like(path, `%${esc}`) : q.ilike(path, `%${esc}`);
-      else if (c.op === "eq") q = c.cs ? q.eq(path, c.value ?? "") : q.ilike(path, esc);
-      else if (c.op === "neq") q = c.cs ? q.neq(path, c.value ?? "") : q.not(path, "ilike", esc);
-      else if (c.op === "blank") q = q.or(`${path}.is.null,${path}.eq.`);
-      else if (c.op === "not_blank") q = q.not(path, "is", null);
-    }
-    const { count } = await q;
-    return count ?? 0;
+    const { data, error } = await supabase.rpc("count_rows", { p_dataset_id: datasetId, p_where: where });
+    if (error) throw new Error(error.message);
+    return Number(data ?? 0);
   }
 
   function countAnswer(n: number, where: FilterCondition[]): string {
@@ -288,7 +314,7 @@ export default function AssistantPanel({
           push({
             role: "assistant",
             kind: "error",
-            text: "I couldn't tell which columns are the Item Code and the New Item Group. Open the Item Group panel (press Ctrl/Cmd+Shift+D, then “Item Group”) to set them once, then ask me again.",
+            text: "I couldn't tell which column is the Item Code or the New Item Group from the headers. Rename them to clearer names, or tell me which columns to use in your message, then ask again.",
           });
           return;
         }
@@ -307,9 +333,9 @@ export default function AssistantPanel({
         const count = (prev as any)?.count ?? 0;
         const notes: string[] = [];
         if (Object.keys(map).length === 0)
-          notes.push('No "FG Prefix" list is saved yet, so only the built-in rules (LMR400, HMOE, HMMC, Battery Cables, Harness, Kits) ran. Add your prefix list in the Item Group panel for the rest.');
+          notes.push('No prefix list found, so only the built-in rules (LMR400, HMOE, HMMC, Battery Cables, Harness, Kits) ran. Put your "Current Prefix → Item Group" table in AI rules or in the message for the rest.');
         if (!fields.type_main)
-          notes.push('I couldn’t find your "Type (RM/FG/TL…)" column — open the Item Group panel to set it, or most rows stay blank.');
+          notes.push('I couldn’t find your "Type (RM/FG/TL…)" column from the headers — most rows will stay blank without it.');
         push({
           role: "assistant",
           kind: "confirm",
@@ -346,7 +372,7 @@ export default function AssistantPanel({
           push({
             role: "assistant",
             kind: "error",
-            text: "I couldn't tell which columns are the New Item Group and New Item Prefix. Open the Item Group panel (Ctrl/Cmd+Shift+D → “Item Group”), set them and click Save table, then ask me again.",
+            text: "I couldn't tell which columns are the New Item Group and New Item Prefix from the headers. Make sure those columns exist (or name them in your message), then ask again.",
           });
           return;
         }
@@ -354,7 +380,7 @@ export default function AssistantPanel({
           push({
             role: "assistant",
             kind: "error",
-            text: "I don't have a prefix table to use. Put your “Item Group → New Prefix” table in AI rules, paste it right here in the message, or save it in the Item Group panel — any of those works. Each row needs the group name and its short code, e.g. “Braided Wires\\tBRW”.",
+            text: "I don't have a prefix table to use. Put your “Item Group → New Prefix” table in AI rules, or paste it right here in the message. Each row needs the group name and its short code, e.g. “Braided Wires\\tBRW”.",
           });
           return;
         }
@@ -517,7 +543,13 @@ export default function AssistantPanel({
   }
 
   return (
-    <aside className="flex w-[380px] shrink-0 flex-col border-l border-slate-200 bg-white">
+    <aside className="relative flex shrink-0 flex-col border-l border-slate-200 bg-white" style={{ width }}>
+      {/* drag handle to resize */}
+      <div
+        onMouseDown={startResize}
+        title="Drag to resize"
+        className="absolute left-0 top-0 z-30 h-full w-1.5 -translate-x-1/2 cursor-col-resize bg-transparent transition-colors hover:bg-indigo-300/60"
+      />
       <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
         <span className="inline-flex items-center gap-2 font-medium">
           <Sparkles size={16} className="text-indigo-600" /> Assistant
@@ -579,7 +611,7 @@ export default function AssistantPanel({
         {messages.map((m, i) => {
           if (m.role === "user") {
             return (
-              <div key={i} className="ml-auto max-w-[85%] rounded-2xl rounded-br-sm bg-indigo-600 px-3 py-2 text-sm text-white">
+              <div key={i} className="ml-auto max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-br-sm bg-indigo-600 px-3 py-2 text-sm text-white">
                 {m.text}
               </div>
             );
@@ -625,6 +657,16 @@ export default function AssistantPanel({
                     )}
                   </p>
                 )}
+                {!isBatch &&
+                  m.affected === 0 &&
+                  m.intent?.action !== "add_column" &&
+                  m.intent?.action !== "delete_column" && (
+                    <p className="mt-1 rounded-md bg-amber-50 px-2 py-1.5 text-[11px] text-amber-800">
+                      No rows match, so nothing would change. Likely the value or column is slightly off — matching
+                      ignores case, so check the spelling/column, or try "unique values of &lt;column&gt;" to see the
+                      exact values present.
+                    </p>
+                  )}
                 {m.applied ? (
                   <p className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
                     <Check size={13} /> Applied
