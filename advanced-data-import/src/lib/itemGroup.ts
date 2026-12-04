@@ -46,6 +46,35 @@ export function detectFields(columns: Column[]): ItemGroupFields {
   return { code, name, description, type_main, type_sub, category, target, prefix };
 }
 
+export type PartNumberFields = {
+  worev: string;
+  itemcode: string;
+  group: string;
+  prefix: string;
+  revision: string;
+  target: string;
+};
+
+// Guess the columns the part-number generator needs, from their labels.
+export function detectPartNumberFields(columns: Column[]): PartNumberFields {
+  const find = (pred: (l: string) => boolean) => columns.find((c) => pred(norm(c.label)))?.key ?? "";
+  const worev =
+    columns.find((c) => /w\/o\s*rev|without\s*rev/.test(norm(c.label)))?.key || find((l) => /code/.test(l) && /rev/.test(l));
+  // the FULL Item Code (with the revision text) — needed to spot "REV" on
+  // alphabetic-revision rows. Must not be the "(w/o rev)" column.
+  const itemcode =
+    columns.find((c) => norm(c.label) === "item code")?.key ||
+    find((l) => /item\s*code/.test(l) && !/w\/o|without/.test(l)) ||
+    find((l) => /\bcode\b/.test(l) && !/w\/o|without/.test(l));
+  const group =
+    columns.find((c) => /new item group/.test(norm(c.label)))?.key || find((l) => /item group/.test(l)) || find((l) => /\bgroup\b/.test(l));
+  const prefix =
+    columns.find((c) => /new item prefix/.test(norm(c.label)))?.key || find((l) => /item prefix/.test(l)) || find((l) => /\bprefix\b/.test(l));
+  const revision = columns.find((c) => norm(c.label) === "revision")?.key || find((l) => /\brevision\b/.test(l));
+  const target = columns.find((c) => /new part number/.test(norm(c.label)))?.key || find((l) => /part\s*(number|no|#)/.test(l));
+  return { worev, itemcode, group, prefix, revision, target };
+}
+
 // A short prefix code like BW, HAR, HMBW, LMR400 (letters/digits, no spaces).
 const CODE = /^[A-Za-z0-9][A-Za-z0-9-]{0,9}$/;
 

@@ -23,6 +23,8 @@ export const ACTIONS = [
   "delete_column",
   "item_group", // run the whole "New Item Group" formula/cascade server-side
   "map_column", // set one column from another via a saved lookup table (e.g. New Item Prefix from Item Group)
+  "part_numbers", // generate the "New Part Number" column (global counter + revision matching)
+  "compute", // flexible: an AI-written read-only SQL transform fills one column (counters, cross-row, derived values)
 ] as const;
 export type Action = (typeof ACTIONS)[number];
 
@@ -42,6 +44,8 @@ export type Intent = {
   steps?: Intent[]; // batch: the ordered list of operations
   source?: string; // map_column: the column whose value is looked up
   target?: string; // map_column: the column to write the mapped value into
+  pairs?: Record<string, string>; // map_column: the lookup the model read from the table/rules
+  sql?: string; // compute: the AI-written read-only SELECT that computes the target column
 };
 
 const WHERE_OPS = ["eq", "neq", "contains", "starts_with", "ends_with", "blank", "not_blank"];
@@ -115,6 +119,12 @@ function describe(i: Intent, cols: Column[]): string {
       if (s && t) return `Fill "${t}" from "${s}" using your saved lookup table`;
       return `Fill the New Item Prefix from the New Item Group using your saved lookup table`;
     }
+    case "part_numbers":
+      return `Generate the "New Part Number" for every eligible row (global counter + revision matching)`;
+    case "compute": {
+      const t = labelOf(i.target, cols);
+      return t ? `Compute "${t}" for every row with a custom rule` : `Compute a column with a custom rule`;
+    }
   }
 }
 
@@ -163,6 +173,31 @@ export function validateIntent(raw: any, cols: Column[]): { intent: Intent; desc
     const target = resolveColumn(raw.target, cols);
     if (source) intent.source = source;
     if (target) intent.target = target;
+    // the model reads the user's "group -> code" table into pairs; keep only
+    // string->string entries, and drop identity rows (a value equal to its key
+    // means the table wasn't really read — never write the group back as the code)
+    if (raw.pairs && typeof raw.pairs === "object" && !Array.isArray(raw.pairs)) {
+      const clean: Record<string, string> = {};
+      for (const [k, v] of Object.entries(raw.pairs)) {
+        const key = String(k).trim();
+        const val = v == null ? "" : String(v).trim();
+        if (key && val && key.toLowerCase() !== val.toLowerCase()) clean[key] = val;
+      }
+      if (Object.keys(clean).length) intent.pairs = clean;
+    }
+    return { intent, description: describe(intent, cols) };
+  }
+
+  // compute: a flexible AI-written transform fills one column. The SQL itself is
+  // generated in a second focused pass (generateTransformSql) and attached later.
+  if (action === "compute") {
+    const target = resolveColumn(raw.target || raw.column, cols);
+    if (!target)
+      throw new Error(
+        `I couldn't tell which column to compute. Name the column to fill (columns are: ${cols.map((c) => c.label).join(", ")}).`
+      );
+    intent.target = target;
+    if (typeof raw.sql === "string" && raw.sql.trim()) intent.sql = raw.sql;
     return { intent, description: describe(intent, cols) };
   }
 
@@ -239,7 +274,9 @@ Allowed "action" values and their fields:
 - "add_column": fields: label, optional after (put the new column to the RIGHT of this column) OR before (to the LEFT of this column)
 - "delete_column": fields: column
 - "item_group": compute / fill the "New Item Group" column for EVERY row from its item-group rules — the Item Code prefix, Type, Category, the "FG Prefix" lookup, and the built-in special cases (LMR400, HMOE/DIODE, HMMC, Battery Cables, Harness, Kits, TL→tools, non-FG→blank). Use this for ANY request to determine / generate / calculate / fill / recompute the "New Item Group" (or just "item group"), HOWEVER long and detailed the description. It needs NO other fields. NEVER express this as a batch of set_value steps.
-- "map_column": fill one column from another column's value using the owner's saved lookup table. Optional fields: source (column to read) and target (column to write). Use this for ANY request to set / fill / match / update the "New Item Prefix" from the "New Item Group" (or "match the item group and set the new prefix", "change the prefix as per the item group / rules", "apply the new prefix mapping"), HOWEVER long the table pasted in the rules. It needs NO inline mapping — the table is already saved. NEVER express this as a batch of set_value steps.
+- "map_column": fill one column from another column's value using a lookup table. Fields: source (column to read — usually "New Item Group"), target (column to write — usually "New Item Prefix"), and "pairs" — the lookup as a JSON object { "<group/source value>": "<code/new value>", ... }. Use this for ANY request to set / fill / match / update the "New Item Prefix" from the "New Item Group" (or "match the item group and set the new prefix", "change the prefix as per the table/rules", "apply the new prefix mapping"). READ the two-column table the user gives — in this message OR in the RULES above — and copy it EXACTLY into "pairs" (left value → right code). The left side is the group name (keep its spaces), the right side is the short code. NEVER map a group to itself. If no table is anywhere, omit "pairs". NEVER express this as a batch of set_value steps.
+- "part_numbers": generate the "New Part Number" column for the whole sheet (a global running counter, a base number per item, and revision suffixes linked to the Revision-0 base row). Use this for ANY request to generate / create / make / fill part numbers (however long and detailed the rules the user pastes). It needs NO other fields — the rules are built in. NEVER express this as set_value or a batch.
+- "compute": the FLEXIBLE catch-all. Use it when the request fills/derives ONE column with logic the other actions CANNOT express — a running/sequential number or counter, an ID built from other columns, a value looked up from OTHER rows (cross-row), a calculation, a conditional formula, text built/parsed/formatted from other columns, numbering within groups, etc. Fields: just target (the column to fill). Do NOT write SQL — only identify that it's a compute task and which column to fill. Prefer the specific actions (set_value, map_column, item_group, part_numbers) when they fit; use "compute" only when none of them can do it.
 
 "where" is an array of conditions combined with AND. Each: {column, op, value, cs}.
 op is one of: eq, neq, contains, starts_with, ends_with, blank, not_blank. (blank/not_blank need no value.)
@@ -254,6 +291,8 @@ Use the exact column label or key from the list above for every "column".
 "Show" / "find" / "see" rows → use "filter".
 Determine / generate / fill / recompute the "New Item Group" (or "item group") from prefixes / Type / Category → use "item_group" (NEVER a batch, no matter how detailed the instructions).
 Fill / match / change the "New Item Prefix" from the "New Item Group" (or "match item group and set new prefix", "change prefix as per the rules/table") → use "map_column" (NEVER a batch, no matter how long the pasted table).
+Generate / create / fill the "New Part Number" (part numbers, part no, part #), however detailed the counter/revision rules → use "part_numbers" (NEVER set_value or a batch).
+Any OTHER "fill/generate/compute/calculate column X" request whose logic the fixed actions can't express (running numbers, cross-row lookups, derived IDs, calculations, per-group numbering, parsing/formatting from other columns) → use "compute" with just the target column.
 
 VALUE EXTRACTION — important: put ONLY the literal value into "value". Strip filler and context words that are not part of the value, such as "in data", "in the data", "in the sheet", "in the column", "in it", "records", "rows", "entries", and any surrounding quotes. For example, "how many item group have Harness in data" has the value "Harness" (NOT "Harness in data"). Never put the column name or trailing words inside the value.
 
@@ -302,11 +341,18 @@ User: determine the New Item Group based on the Item Code prefix, Item Name, Des
 User: generate the new item group / fill the item group column / recompute item groups
 {"action":"item_group"}
 
-User: in ai rules i mentioned item group new prefix so match item group and if prefix is old in our column then change as per prefix
-{"action":"map_column"}
+User: Fill the New Item Prefix for group using this table:
+Braided Wires	BRW
+Harness	HAR
+LMR Cable	LMR
+tools	TLS
+{"action":"map_column","source":"New Item Group","target":"New Item Prefix","pairs":{"Braided Wires":"BRW","Harness":"HAR","LMR Cable":"LMR","tools":"TLS"}}
 
-User: set the new item prefix from the item group / fill new prefix per the rules table / match item group and set new prefix
-{"action":"map_column"}
+User: match item group and set new prefix as per the table in my rules
+{"action":"map_column","source":"New Item Group","target":"New Item Prefix","pairs":{"<copy EVERY row of the rules table: group -> code>":"..."}}
+
+User: Generate part numbers in the New Part Number column … PREFIX-2600001 … global counter … Revision 0 base … revision suffix -001 … (any length of rules)
+{"action":"part_numbers"}
 
 User: how many item group have Harness in data
 {"action":"count","where":[{"column":"New Item Group","op":"eq","value":"Harness"}]}
@@ -487,4 +533,51 @@ export async function nlToIntent(
   throw new Error(
     "I couldn't turn that into an action. Try wording it as a clear change (what to set, and on which rows), or ask it in two shorter steps."
   );
+}
+
+// Write ONE read-only PostgreSQL SELECT that computes the target column. The
+// query runs against a scoped `rows` CTE and must return (id, value). Pass
+// fixError to ask the model to repair a query the database rejected.
+export async function generateTransformSql(
+  prompt: string,
+  cols: Column[],
+  targetKey: string,
+  fixError?: string
+): Promise<string> {
+  const { client, model } = getClient();
+  const schema = cols.map((c) => `  - "${c.label}"  ->  data->>'${c.key}'`).join("\n");
+  const targetLabel = cols.find((c) => c.key === targetKey)?.label ?? targetKey;
+  const sys = `You write ONE read-only PostgreSQL SELECT that fills a spreadsheet column. Output ONLY JSON: {"sql":"<your single SELECT>"}.
+
+A CTE named "rows" is already defined for you (do not redefine it). Its columns:
+  - id (uuid)          the row id — you must return this
+  - data (jsonb)       the row's cell values
+  - row_index (bigint) the row's position in the sheet (use it for ordering / sequential logic)
+  - status (text)
+Read any sheet column as TEXT with data->>'<key>'. The columns:
+${schema}
+
+Fill the column "${targetLabel}" (key: ${targetKey}).
+
+Return EXACTLY two columns, aliased:
+  - id    = the row's id (rows.id)
+  - value = the new TEXT value for "${targetLabel}"
+Return ONLY the rows that should change; omit rows that must keep their current value.
+
+You MAY use: SELECT / WITH (sub-CTEs are fine), the "rows" CTE joined to itself for cross-row logic, window functions (row_number() over (order by row_index), count(*), etc.), CASE, arithmetic, casts, and string functions (lpad, split_part, regexp_replace, trim, upper, …).
+You MUST NOT: reference any table other than "rows"; use INSERT/UPDATE/DELETE or any DDL; use ';'; write more than one statement; use pg_* or information_schema.
+
+Parse numbers from text carefully: guard first, e.g. case when trim(data->>'revision') ~ '^[0-9]+$' then (data->>'revision')::int end.
+Give every intermediate CTE a lowercase name that is NOT a reserved word. Reference "rows" for the base data.`;
+
+  const msg = await client.messages.create({
+    model,
+    max_tokens: 4096,
+    system: [{ type: "text", text: sys + (fixError ? `\n\nYour previous query failed with this database error. Fix it:\n${fixError}` : "") }],
+    messages: [{ role: "user", content: prompt }],
+  });
+  const data = extractJson(textOf(msg));
+  const sql = data && typeof data.sql === "string" ? data.sql.trim() : "";
+  if (!sql) throw new Error("I couldn't turn that into a transform. Try describing the rule more concretely.");
+  return sql;
 }

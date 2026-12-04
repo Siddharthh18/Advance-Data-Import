@@ -1,17 +1,34 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Sparkles, X, Send, Loader2, Check, AlertTriangle } from "lucide-react";
+import { Sparkles, X, Send, Loader2, Check, AlertTriangle, Undo2 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import type { Column, FilterCondition } from "@/lib/types";
-import { detectFields, extractInlineTable, type ItemGroupFields } from "@/lib/itemGroup";
+import { detectFields, detectPartNumberFields, extractInlineTable, type ItemGroupFields } from "@/lib/itemGroup";
 
 type Msg =
   | { role: "user"; text: string }
   | { role: "assistant"; kind: "text"; text: string }
   | { role: "assistant"; kind: "error"; text: string }
   | { role: "assistant"; kind: "confirm"; text: string; intent: any; affected: number; applied?: boolean; warning?: string }
-  | { role: "assistant"; kind: "result"; text: string };
+  | { role: "assistant"; kind: "result"; text: string; undoId?: string; undone?: boolean };
+
+// Recognise the two heavy, deterministic jobs from the wording alone, so they
+// can run WITHOUT a model round-trip (big speed win). Returns null for anything
+// that should still go to the model. Deliberately conservative: it won't fire
+// for questions ("how many part numbers"), for clear/delete, or when the prompt
+// mixes in another operation.
+function fastClassify(p: string): "part_numbers" | "item_group" | null {
+  const s = p.toLowerCase();
+  const otherOps = /\b(delete|remove|add|replace|rename|clear|set value|how many|count|unique|distinct)\b/.test(s);
+  const partish = /\b(part\s*number|part\s*no|part\s*#)\b/.test(s) || /new part number/.test(s);
+  const groupish = /\b(new item group|item group)\b/.test(s);
+  const genVerb = /\b(generate|create|make|fill|populate|assign|produce|build|recompute|compute|calculate|determine)\b/.test(s);
+  if (partish && groupish) return null; // both jobs in one prompt — let the model split it
+  if (partish && genVerb && !otherOps) return "part_numbers";
+  if (groupish && genVerb && !otherOps) return "item_group";
+  return null;
+}
 
 export default function AssistantPanel({
   datasetId,
@@ -21,6 +38,7 @@ export default function AssistantPanel({
   onApplyFilter,
   onDataChanged,
   onColumnsChanged,
+  onBusyChange,
 }: {
   datasetId: string;
   columns: Column[];
@@ -29,6 +47,7 @@ export default function AssistantPanel({
   onApplyFilter: (c: FilterCondition[]) => void;
   onDataChanged: () => void;
   onColumnsChanged: (c: Column[]) => void;
+  onBusyChange?: (busy: boolean) => void;
 }) {
   const supabase = useMemo(() => createClient(), []);
   const storeKey = `dataimport:assist:${datasetId}`;
@@ -45,6 +64,14 @@ export default function AssistantPanel({
   const [busy, setBusy] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
+
+  // While the assistant is thinking or applying a change, tell the grid so it
+  // can go view-only — the user shouldn't hand-edit cells the AI is rewriting.
+  useEffect(() => {
+    onBusyChange?.(busy);
+  }, [busy, onBusyChange]);
+  // if the panel ever unmounts mid-run, release the lock so the grid isn't stuck
+  useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
 
   // resizable width (drag the left edge). Persisted per browser.
   const WIDTH_KEY = "dataimport:assistWidth";
@@ -229,13 +256,22 @@ export default function AssistantPanel({
     push({ role: "user", text: prompt });
     setBusy(true);
     try {
-      const res = await fetch(`/api/datasets/${datasetId}/assistant`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "The assistant couldn't handle that.");
+      // Fast path: obvious deterministic jobs (part numbers / item group) run
+      // the built-in generator directly, with NO model call — the big speed win
+      // on heavy, repeated commands. Everything else goes to the model.
+      const fast = fastClassify(prompt);
+      let json: any;
+      if (fast) {
+        json = { intent: { action: fast } };
+      } else {
+        const res = await fetch(`/api/datasets/${datasetId}/assistant`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt }),
+        });
+        json = await res.json();
+        if (!res.ok) throw new Error(json.error || "The assistant couldn't handle that.");
+      }
 
       // "how many …" — count and report the number (no filtering, no change)
       if (json.intent?.action === "count") {
@@ -277,6 +313,90 @@ export default function AssistantPanel({
       }
       if (!canEdit) {
         push({ role: "assistant", kind: "error", text: "You have view-only access, so this change can't be applied." });
+        return;
+      }
+
+      // "New Part Number" — generate the whole column server-side (global
+      // counter + revision matching). The detailed rules are built in.
+      if (json.intent?.action === "part_numbers") {
+        const f = detectPartNumberFields(columns);
+        const missing = (["worev", "group", "prefix", "revision", "target"] as const).filter((k) => !f[k]);
+        if (missing.length) {
+          const labelFor: Record<string, string> = {
+            worev: "Item Code (w/o rev)",
+            group: "New Item Group",
+            prefix: "New Item Prefix",
+            revision: "Revision",
+            target: "New Part Number",
+          };
+          push({
+            role: "assistant",
+            kind: "error",
+            text: `I couldn't find these column(s) from the headers: ${missing.map((k) => labelFor[k]).join(", ")}. Make sure they exist in the sheet, then try again.`,
+          });
+          return;
+        }
+        const { data: prev, error: pErr } = await supabase.rpc("generate_part_numbers", {
+          p_dataset_id: datasetId,
+          p_fields: f,
+          p_dry_run: true,
+        });
+        if (pErr) {
+          push({ role: "assistant", kind: "error", text: pErr.message });
+          return;
+        }
+        const count = (prev as any)?.count ?? 0;
+        push({
+          role: "assistant",
+          kind: "confirm",
+          text: 'Generate the "New Part Number" for every eligible row (global counter, revision suffixes). Only rows with both New Item Group and New Item Prefix are numbered; nothing else is changed.',
+          intent: { action: "part_numbers", fields: f },
+          affected: count,
+          warning: json.warning,
+        });
+        return;
+      }
+
+      // compute: a flexible AI-written transform fills one column
+      if (json.intent?.action === "compute") {
+        const target = json.intent.target as string;
+        const sql = json.intent.sql as string;
+        if (!target || !sql) {
+          push({ role: "assistant", kind: "error", text: "I couldn't build that computation. Try describing the rule more concretely." });
+          return;
+        }
+        const { data: prev, error: pErr } = await supabase.rpc("compute_transform", {
+          p_dataset_id: datasetId,
+          p_target: target,
+          p_sql: sql,
+          p_dry_run: true,
+          p_label: "compute",
+        });
+        if (pErr) {
+          push({
+            role: "assistant",
+            kind: "error",
+            text: "That computation couldn't run: " + pErr.message + "\n\nTry rephrasing the rule more concretely, or break it into smaller steps.",
+          });
+          return;
+        }
+        const count = (prev as any)?.count ?? 0;
+        const tLabel = columns.find((c) => c.key === target)?.label || target;
+        const sample = ((prev as any)?.sample ?? []) as { from: string | null; to: string | null }[];
+        const preview = sample
+          .slice(0, 3)
+          .map((s) => `${s.from ? s.from : "(blank)"} → ${s.to ?? ""}`)
+          .join(",  ");
+        push({
+          role: "assistant",
+          kind: "confirm",
+          text:
+            `Compute "${tLabel}" with your rule. ${Number(count).toLocaleString()} row(s) would change; no other column is touched.` +
+            (preview ? `\nExamples:  ${preview}` : ""),
+          intent: { action: "compute", target, sql },
+          affected: count,
+          warning: json.warning,
+        });
         return;
       }
 
@@ -358,15 +478,30 @@ export default function AssistantPanel({
         const det = detectFields(columns);
         const groupCol = json.intent.source || saved.target || det.target; // read: New Item Group
         const prefixCol = json.intent.target || saved.prefix || det.prefix; // write: New Item Prefix
-        // source the lookup from the prompt, the AI rules, or the saved panel
-        // table (prompt wins, then rules, then saved)
+
+        // Build the lookup, most trustworthy first:
+        //   1) pairs the model read from the table (handles any spacing)
+        //   2) table parsed from the prompt
+        //   3) table parsed from the AI rules
+        //   4) (last) the legacy saved map
+        const modelPairs =
+          json.intent.pairs && typeof json.intent.pairs === "object" ? (json.intent.pairs as Record<string, string>) : {};
         const inline = extractInlineTable(prompt);
         const fromRules = extractInlineTable(((ds as any)?.ai_rules as string) ?? "");
-        const map = {
-          ...((ds as any)?.group_prefix_map ?? {}),
-          ...fromRules.groupPrefixMap,
-          ...inline.groupPrefixMap,
-        } as Record<string, string>;
+        let map: Record<string, string> =
+          Object.keys(modelPairs).length
+            ? modelPairs
+            : Object.keys(inline.groupPrefixMap).length
+            ? inline.groupPrefixMap
+            : Object.keys(fromRules.groupPrefixMap).length
+            ? fromRules.groupPrefixMap
+            : ((ds as any)?.group_prefix_map ?? {});
+        // reject an identity map (group -> same group): that's the bug where the
+        // group name ends up in the prefix column instead of its code
+        const hasRealMapping = Object.entries(map).some(
+          ([k, v]) => String(v).trim().toLowerCase() !== String(k).trim().toLowerCase()
+        );
+        if (!hasRealMapping) map = {};
 
         if (!groupCol || !prefixCol) {
           push({
@@ -376,11 +511,19 @@ export default function AssistantPanel({
           });
           return;
         }
+        if (groupCol === prefixCol) {
+          push({
+            role: "assistant",
+            kind: "error",
+            text: "The source and target look like the same column. Tell me which column to read (e.g. New Item Group) and which to fill (New Item Prefix).",
+          });
+          return;
+        }
         if (Object.keys(map).length === 0) {
           push({
             role: "assistant",
             kind: "error",
-            text: "I don't have a prefix table to use. Put your “Item Group → New Prefix” table in AI rules, or paste it right here in the message. Each row needs the group name and its short code, e.g. “Braided Wires\\tBRW”.",
+            text: "I couldn't read a valid Item Group → New Prefix table (each row needs the group name and a DIFFERENT short code, e.g. “Braided Wires → BRW”). Paste it in the message or put it in AI rules, then try again.",
           });
           return;
         }
@@ -449,9 +592,116 @@ export default function AssistantPanel({
     }
   }
 
+  // snapshot what a change will touch so it can be undone, then return the undo id
+  async function takeSnapshot(intent: any): Promise<string | undefined> {
+    // compute makes its own undo snapshot inside compute_transform
+    if (intent.action === "compute") return undefined;
+    try {
+      const a = intent.action;
+      let columns: string[] = [];
+      let saveColumns = false;
+      let deleteWhere: any = null;
+      let rowsWhere: any = null; // snapshot ONLY the rows a change actually touches
+      if (a === "set_value" || a === "clear_value") {
+        columns = [intent.column];
+        rowsWhere = intent.where && intent.where.length ? intent.where : null;
+      } else if (a === "find_replace") {
+        columns = [intent.column];
+        rowsWhere = intent.find ? [{ column: intent.column, op: "contains", value: intent.find }] : null;
+      } else if (a === "map_column") {
+        columns = intent.target ? [intent.target] : [];
+        rowsWhere = intent.map ? [{ column: intent.source, op: "in", values: Object.keys(intent.map) }] : null;
+      } else if (a === "item_group") {
+        columns = intent.fields?.target ? [intent.fields.target] : []; // whole column (any row can change)
+      } else if (a === "part_numbers") {
+        columns = intent.fields?.target ? [intent.fields.target] : [];
+        // only the rows with both group and prefix get numbered
+        if (intent.fields?.group && intent.fields?.prefix)
+          rowsWhere = [
+            { column: intent.fields.group, op: "not_blank" },
+            { column: intent.fields.prefix, op: "not_blank" },
+          ];
+      } else if (a === "add_column" || a === "delete_column") {
+        saveColumns = true;
+      } else if (a === "delete_rows") {
+        deleteWhere = intent.where ?? [];
+      } else if (a === "batch") {
+        saveColumns = true;
+        const set = new Set<string>();
+        for (const st of intent.steps ?? []) if (st.column) set.add(st.column);
+        columns = [...set];
+      }
+      const { data } = await supabase.rpc("undo_snapshot", {
+        p_dataset_id: datasetId,
+        p_label: a,
+        p_columns: columns,
+        p_save_columns: saveColumns,
+        p_delete_where: deleteWhere,
+        p_rows_where: rowsWhere,
+      });
+      return (data as string) || undefined;
+    } catch {
+      return undefined; // snapshot is best-effort; undo just won't be offered
+    }
+  }
+
+  async function undo(idx: number, undoId: string) {
+    setBusy(true);
+    try {
+      const { error } = await supabase.rpc("undo_apply", { p_undo_id: undoId });
+      if (error) throw new Error(error.message);
+      setMessages((prev) => prev.map((m, i) => (i === idx && m.role === "assistant" && m.kind === "result" ? { ...m, undone: true } : m)));
+      push({ role: "assistant", kind: "text", text: "Undone — the change was reversed." });
+      onDataChanged();
+    } catch (e: any) {
+      push({ role: "assistant", kind: "error", text: e?.message || "Couldn't undo that." });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function apply(idx: number, intent: any) {
     setBusy(true);
     try {
+      // capture a restore point BEFORE the change runs
+      const undoId = await takeSnapshot(intent);
+
+      // compute: run the AI-written transform (it makes its own undo snapshot)
+      if (intent.action === "compute") {
+        const { data: result, error } = await supabase.rpc("compute_transform", {
+          p_dataset_id: datasetId,
+          p_target: intent.target,
+          p_sql: intent.sql,
+          p_dry_run: false,
+          p_label: "compute",
+        });
+        if (error) throw new Error(error.message);
+        setMessages((prev) =>
+          prev.map((m, i) => (i === idx && m.role === "assistant" && m.kind === "confirm" ? { ...m, applied: true } : m))
+        );
+        const n = (result as any)?.count ?? 0;
+        push({ role: "assistant", kind: "result", text: `Done — computed ${Number(n).toLocaleString()} row(s).`, undoId: (result as any)?.undo_id || undefined });
+        onDataChanged();
+        return;
+      }
+
+      // "New Part Number": one server-side pass
+      if (intent.action === "part_numbers") {
+        const { data: result, error } = await supabase.rpc("generate_part_numbers", {
+          p_dataset_id: datasetId,
+          p_fields: intent.fields,
+          p_dry_run: false,
+        });
+        if (error) throw new Error(error.message);
+        setMessages((prev) =>
+          prev.map((m, i) => (i === idx && m.role === "assistant" && m.kind === "confirm" ? { ...m, applied: true } : m))
+        );
+        const n = (result as any)?.count ?? 0;
+        push({ role: "assistant", kind: "result", text: `Done — set the New Part Number on ${Number(n).toLocaleString()} row(s).`, undoId });
+        onDataChanged();
+        return;
+      }
+
       // "New Item Group": one server-side pass over the whole dataset
       if (intent.action === "item_group") {
         const { data: result, error } = await supabase.rpc("generate_item_group", {
@@ -466,7 +716,7 @@ export default function AssistantPanel({
           prev.map((m, i) => (i === idx && m.role === "assistant" && m.kind === "confirm" ? { ...m, applied: true } : m))
         );
         const n = (result as any)?.count ?? 0;
-        push({ role: "assistant", kind: "result", text: `Done — set the New Item Group on ${Number(n).toLocaleString()} row(s).` });
+        push({ role: "assistant", kind: "result", text: `Done — set the New Item Group on ${Number(n).toLocaleString()} row(s).`, undoId });
         onDataChanged();
         return;
       }
@@ -486,7 +736,7 @@ export default function AssistantPanel({
           prev.map((m, i) => (i === idx && m.role === "assistant" && m.kind === "confirm" ? { ...m, applied: true } : m))
         );
         const n = (result as any)?.count ?? 0;
-        push({ role: "assistant", kind: "result", text: `Done — set the prefix on ${Number(n).toLocaleString()} row(s).` });
+        push({ role: "assistant", kind: "result", text: `Done — set the prefix on ${Number(n).toLocaleString()} row(s).`, undoId });
         onDataChanged();
         return;
       }
@@ -510,7 +760,7 @@ export default function AssistantPanel({
           if (step.action === "add_column" || step.action === "delete_column") touchedColumns = true;
         }
         setMessages((prev) => prev.map((m, i) => (i === idx && m.role === "assistant" && m.kind === "confirm" ? { ...m, applied: true } : m)));
-        push({ role: "assistant", kind: "result", text: `Done — ran ${steps.length} step(s).` });
+        push({ role: "assistant", kind: "result", text: `Done — ran ${steps.length} step(s).`, undoId });
         if (touchedColumns) {
           const { data } = await supabase.from("datasets").select("columns").eq("id", datasetId).single();
           if (data?.columns) onColumnsChanged(data.columns as Column[]);
@@ -528,7 +778,7 @@ export default function AssistantPanel({
 
       setMessages((prev) => prev.map((m, i) => (i === idx && m.role === "assistant" && m.kind === "confirm" ? { ...m, applied: true } : m)));
       const n = (result as any)?.affected ?? 0;
-      push({ role: "assistant", kind: "result", text: `Done — ${Number(n).toLocaleString()} row(s) updated.` });
+      push({ role: "assistant", kind: "result", text: `Done — ${Number(n).toLocaleString()} row(s) updated.`, undoId });
 
       if (intent.action === "add_column" || intent.action === "delete_column") {
         const { data } = await supabase.from("datasets").select("columns").eq("id", datasetId).single();
@@ -697,6 +947,22 @@ export default function AssistantPanel({
           return (
             <div key={i} className="max-w-[90%] whitespace-pre-line rounded-2xl rounded-bl-sm bg-slate-100 px-3 py-2 text-sm text-slate-700">
               {m.text}
+              {m.kind === "result" && m.undoId && (
+                <div className="mt-1.5">
+                  {m.undone ? (
+                    <span className="text-xs text-slate-400">Undone</span>
+                  ) : (
+                    <button
+                      onClick={() => undo(i, m.undoId!)}
+                      disabled={busy}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                      title="Reverse this change"
+                    >
+                      <Undo2 size={12} /> Undo
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           );
         })}

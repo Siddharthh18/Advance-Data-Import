@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getRequestUser } from "@/lib/server-auth";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { nlToIntent, validateIntent, planSteps } from "@/lib/intent";
+import { nlToIntent, validateIntent, planSteps, generateTransformSql } from "@/lib/intent";
 import type { Column } from "@/lib/types";
 
 // actions that can live inside a batch (the ones apply_operation runs per step)
@@ -49,9 +49,10 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
 
   // Only decompose plain multi-change edits. Questions and the big one-shot jobs
   // (item group / new prefix) must stay whole, so we don't pull them apart.
-  const bigJobOrQuestion = /\b(item group|new item group|new item prefix|new prefix|how many|count|number of|unique|distinct)\b/i.test(
-    prompt
-  );
+  const bigJobOrQuestion =
+    /\b(item group|new item group|new item prefix|new prefix|part number|part no|part #|how many|count|number of|unique|distinct|generate|compute|calculate|derive|populate|sequential|running number|counter|serial)\b/i.test(
+      prompt
+    );
   const looksMultiPart = /\n|;|\band\b|\bthen\b|\balso\b|\bafter that\b/i.test(prompt) || prompt.length > 140;
 
   let intent: any, description: string, warning: string | undefined;
@@ -87,6 +88,15 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       ({ intent, description, warning } = await singleShot());
     } catch (e2: any) {
       return NextResponse.json({ error: e2?.message || "I couldn't understand that request." }, { status: 400 });
+    }
+  }
+
+  // compute: write the read-only transform SQL in a focused second pass
+  if (intent?.action === "compute" && !intent.sql) {
+    try {
+      intent.sql = await generateTransformSql(prompt, cols, intent.target);
+    } catch (e: any) {
+      return NextResponse.json({ error: e?.message || "I couldn't build that transform." }, { status: 400 });
     }
   }
 

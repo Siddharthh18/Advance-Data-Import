@@ -144,17 +144,35 @@ export default function ImportWizard({ onClose }: { onClose: () => void }) {
       }
 
       const total = dataRows.length;
-      for (let i = 0; i < total; i += CHUNK) {
-        const batch = dataRows.slice(i, i + CHUNK).map((r) => rowToObject(prepared.columns, r as unknown[]));
+      // Upload chunks through a small concurrency pool instead of strictly one
+      // at a time — on 82k rows that's ~40 round-trips, and sending a few at
+      // once cuts the wall-clock time a lot while staying gentle on the DB.
+      // Each chunk carries its own startIndex, so order doesn't depend on
+      // which finishes first.
+      const starts: number[] = [];
+      for (let i = 0; i < total; i += CHUNK) starts.push(i);
+      const CONCURRENCY = 4;
+      let uploaded = 0;
+      let cursor = 0;
+      const uploadOne = async (start: number) => {
+        const batch = dataRows.slice(start, start + CHUNK).map((r) => rowToObject(prepared.columns, r as unknown[]));
         const res = await fetch(`/api/datasets/${id}/rows`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ rows: batch, startIndex: i }),
+          body: JSON.stringify({ rows: batch, startIndex: start }),
         });
         const j = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(j.error || "Importing rows failed.");
-        setProgress(total === 0 ? 100 : Math.max(5, Math.round(((i + batch.length) / total) * 100)));
-      }
+        uploaded += batch.length;
+        setProgress(total === 0 ? 100 : Math.max(5, Math.round((uploaded / total) * 100)));
+      };
+      const worker = async () => {
+        while (cursor < starts.length) {
+          const start = starts[cursor++];
+          await uploadOne(start);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, starts.length) }, worker));
       // record the final count
       const supabase = createClient();
       await supabase.from("datasets").update({ row_count: total }).eq("id", id);

@@ -107,6 +107,7 @@ export default function DatasetView({
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
   const [loading, setLoading] = useState(true);
+  const [fetchError, setFetchError] = useState<string | null>(null);
 
   const [filterInputs, setFilterInputs] = useState<Record<string, string>>({});
   const [extraConditions, setExtraConditions] = useState<FilterCondition[]>([]);
@@ -117,6 +118,8 @@ export default function DatasetView({
   // once the assistant has been opened we keep it mounted (just hidden) so work
   // in progress isn't thrown away — and its result still lands — if you close it
   const [assistantMounted, setAssistantMounted] = useState(false);
+  // true while the assistant is thinking / applying — the grid goes view-only
+  const [assistantBusy, setAssistantBusy] = useState(false);
 
   // row-level notes
   const [activeRowId, setActiveRowId] = useState<string | null>(null);
@@ -197,57 +200,53 @@ export default function DatasetView({
   // update state, so overlapping fetches (fast typing, or a refresh right after
   // an edit) never let a stale response win — and none get cancelled, so a
   // legitimate refresh always completes.
-  // apply the current filter conditions to a query (shared by data + count)
-  const applyConditions = useCallback(
-    (q: any) => {
-      for (const c of conditions) {
-        const path = `data->>${c.column}`;
-        // match the typed text literally (escape LIKE wildcards); ignore case unless cs
-        const esc = (c.value ?? "").replace(/[%_\\]/g, (m) => `\\${m}`);
-        if (c.op === "contains") q = c.cs ? q.like(path, `%${esc}%`) : q.ilike(path, `%${esc}%`);
-        else if (c.op === "starts_with") q = c.cs ? q.like(path, `${esc}%`) : q.ilike(path, `${esc}%`);
-        else if (c.op === "ends_with") q = c.cs ? q.like(path, `%${esc}`) : q.ilike(path, `%${esc}`);
-        else if (c.op === "eq") q = c.cs ? q.eq(path, c.value ?? "") : q.ilike(path, esc);
-        else if (c.op === "neq") q = c.cs ? q.neq(path, c.value ?? "") : q.not(path, "ilike", esc);
-        else if (c.op === "blank") q = q.or(`${path}.is.null,${path}.eq.`);
-        // not empty = NOT (col = "") — excludes both "" and null, mirroring the
-        // blank check. (IS NOT NULL kept "" cells; .neq(path,"") matched nothing.)
-        else if (c.op === "not_blank") q = q.not(path, "eq", "");
-      }
-      return q;
-    },
-    [conditions]
-  );
-
   const fetchRows = useCallback(async () => {
     const seq = ++reqSeq.current;
     setLoading(true);
 
     const from = (page - 1) * pageSize;
-    const to = from + pageSize - 1;
     const sig = JSON.stringify(conditions);
     const needCount = countedSig.current !== sig;
 
     try {
-      // 1) ROWS — fast, runs on its own so it never waits on the count. This is
-      //    the fix for "first search comes back empty": previously the exact
-      //    count was bundled into the same request, and on a cold/slow count the
-      //    whole query failed and returned no rows.
-      const dq = applyConditions(
-        supabase.from("dataset_rows").select("id,row_index,data,status").eq("dataset_id", datasetId)
-      );
-      const { data, error } = await dq.order("row_index", { ascending: true }).range(from, to);
+      // 1) ROWS — fetched SERVER-SIDE via page_rows, which applies the SAME
+      //    filter logic and the same long statement_timeout as count_rows. The
+      //    old path read the page straight from PostgREST; on a cold 82k-row
+      //    scan a "contains" filter could exceed PostgREST's short timeout,
+      //    come back as an error, and leave the PREVIOUS (unfiltered) rows on
+      //    screen while the count still updated — the "1 rows" header over a
+      //    full grid that only fixed itself on the second (warm) try. Going
+      //    through page_rows makes the rows and the count agree every time.
+      const { data, error } = await supabase.rpc("page_rows", {
+        p_dataset_id: datasetId,
+        p_where: conditions,
+        p_offset: from,
+        p_limit: pageSize,
+      });
       if (seq !== reqSeq.current) return; // a newer fetch started — drop this result
-      if (!error) setRows((data ?? []) as DatasetRow[]);
-      setLoading(false); // show the grid now; the count can catch up after
-    } catch {
-      if (seq === reqSeq.current) setLoading(false);
+      if (error) {
+        // never keep stale rows that contradict the filter/count — clear and
+        // let the grid show a retry prompt instead of lying about what's shown.
+        setRows([]);
+        setFetchError(error.message || "Couldn't load rows.");
+      } else {
+        setRows((data ?? []) as DatasetRow[]);
+        setFetchError(null);
+      }
+      setLoading(false);
+    } catch (e: any) {
+      if (seq === reqSeq.current) {
+        setRows([]);
+        setFetchError(e?.message || "Couldn't load rows.");
+        setLoading(false);
+      }
       return;
     }
 
     // 2) COUNT — only when the filter changed. Done in the database (count_rows)
-    //    for correct NULL/"" handling and so a slow/large scan can't blank the
-    //    grid. Tolerant of failure: on error we keep the previous total.
+    //    for correct NULL/"" handling. It shares its WHERE logic with page_rows,
+    //    so the number and the rows can never disagree. Tolerant of failure: on
+    //    error we keep the previous total.
     if (needCount) {
       try {
         const { data: cnt, error: cErr } = await supabase.rpc("count_rows", {
@@ -262,7 +261,7 @@ export default function DatasetView({
         /* keep the previous total; the rows already rendered */
       }
     }
-  }, [supabase, datasetId, conditions, page, pageSize, applyConditions]);
+  }, [supabase, datasetId, conditions, page, pageSize]);
 
   useEffect(() => {
     fetchRows();
@@ -618,6 +617,13 @@ export default function DatasetView({
 
         {/* grid + pagination wrapper (relative, so the search overlay covers both) */}
         <div className="relative flex-1 flex flex-col min-h-0">
+          {/* view-only banner while the assistant is applying a change */}
+          {assistantBusy && (
+            <div className="shrink-0 flex items-center gap-2 border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-xs font-medium text-amber-800">
+              <Loader2 size={13} className="animate-spin" />
+              Assistant is working — the sheet is view-only until it finishes.
+            </div>
+          )}
           {/* grid */}
           <div className="grid-scroll flex-1 min-h-0 overflow-auto">
           <table
@@ -694,7 +700,8 @@ export default function DatasetView({
                     <select
                       value={r.status ?? ""}
                       onChange={(e) => saveStatus(r.id, (e.target.value || null) as RowStatus)}
-                      className={`w-full rounded px-1.5 py-1 text-xs font-medium ${STATUS_STYLE[r.status ?? ""]}`}
+                      disabled={assistantBusy}
+                      className={`w-full rounded px-1.5 py-1 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-60 ${STATUS_STYLE[r.status ?? ""]}`}
                     >
                       {STATUS_OPTIONS.map((o) => (
                         <option key={o.value} value={o.value}>
@@ -723,7 +730,7 @@ export default function DatasetView({
                     <EditableCell
                       key={c.key}
                       value={r.data[c.key] ?? ""}
-                      editable={canEdit}
+                      editable={canEdit && !assistantBusy}
                       onCommit={(v) => saveCell(r.id, c.key, v)}
                     />
                   ))}
@@ -734,7 +741,22 @@ export default function DatasetView({
 
             {!loading && rows.length === 0 && (
               <div className="grid place-items-center py-20 text-sm text-slate-400">
-                No rows match your filters.
+                {fetchError ? (
+                  <div className="flex flex-col items-center gap-2 text-center">
+                    <span className="text-slate-500">Couldn&apos;t load these rows just now.</span>
+                    <button
+                      onClick={() => {
+                        setFetchError(null);
+                        fetchRows();
+                      }}
+                      className="rounded-md border border-indigo-200 bg-white px-3 py-1.5 text-xs font-medium text-indigo-600 hover:bg-indigo-50"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                ) : (
+                  "No rows match your filters."
+                )}
               </div>
             )}
           </div>
@@ -834,6 +856,7 @@ export default function DatasetView({
               fetchRows();
             }}
             onColumnsChanged={onColumnsChanged}
+            onBusyChange={setAssistantBusy}
           />
         </div>
       )}
