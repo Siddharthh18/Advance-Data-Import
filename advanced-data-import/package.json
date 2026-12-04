@@ -12,6 +12,7 @@
     "@anthropic-ai/sdk": "^1.16.0",
     "@supabase/ssr": "^0.5.2",
     "@supabase/supabase-js": "^2.45.4",
+    "@vercel/speed-insights": "^2.1.1",
     "lucide-react": "^1.85.0",
     "mammoth": "^1.13.0",
     "next": "^16.4.6",
