@@ -144,35 +144,33 @@ export default function ImportWizard({ onClose }: { onClose: () => void }) {
       }
 
       const total = dataRows.length;
-      // Upload chunks through a small concurrency pool instead of strictly one
-      // at a time — on 82k rows that's ~40 round-trips, and sending a few at
-      // once cuts the wall-clock time a lot while staying gentle on the DB.
-      // Each chunk carries its own startIndex, so order doesn't depend on
-      // which finishes first.
-      const starts: number[] = [];
-      for (let i = 0; i < total; i += CHUNK) starts.push(i);
-      const CONCURRENCY = 4;
-      let uploaded = 0;
-      let cursor = 0;
-      const uploadOne = async (start: number) => {
-        const batch = dataRows.slice(start, start + CHUNK).map((r) => rowToObject(prepared.columns, r as unknown[]));
-        const res = await fetch(`/api/datasets/${id}/rows`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ rows: batch, startIndex: start }),
-        });
-        const j = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(j.error || "Importing rows failed.");
-        uploaded += batch.length;
-        setProgress(total === 0 ? 100 : Math.max(5, Math.round((uploaded / total) * 100)));
-      };
-      const worker = async () => {
-        while (cursor < starts.length) {
-          const start = starts[cursor++];
-          await uploadOne(start);
+      // Upload one chunk at a time. (Sending several chunks in parallel
+      // overwhelmed the free-tier database and caused "statement timeout"
+      // errors, so we stay sequential — this is the version that imports large
+      // sheets reliably.) A failed chunk is retried once after a short pause so
+      // a transient blip doesn't fail the whole import.
+      for (let i = 0; i < total; i += CHUNK) {
+        const batch = dataRows.slice(i, i + CHUNK).map((r) => rowToObject(prepared.columns, r as unknown[]));
+        let ok = false;
+        let lastErr = "";
+        for (let attempt = 0; attempt < 2 && !ok; attempt++) {
+          if (attempt > 0) await new Promise((r) => setTimeout(r, 1500));
+          try {
+            const res = await fetch(`/api/datasets/${id}/rows`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ rows: batch, startIndex: i }),
+            });
+            const j = await res.json().catch(() => ({}));
+            if (res.ok) ok = true;
+            else lastErr = j.error || "Importing rows failed.";
+          } catch (e: any) {
+            lastErr = e?.message || "Importing rows failed.";
+          }
         }
-      };
-      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, starts.length) }, worker));
+        if (!ok) throw new Error(lastErr || "Importing rows failed.");
+        setProgress(total === 0 ? 100 : Math.max(5, Math.round(((i + batch.length) / total) * 100)));
+      }
       // record the final count
       const supabase = createClient();
       await supabase.from("datasets").update({ row_count: total }).eq("id", id);
